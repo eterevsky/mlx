@@ -434,15 +434,10 @@ void CommandEncoder::end_encoding() {
   //   from the map to limit the growth of the map and avoid unnecessary waits
   // - Temporaries are a special case as they do not cross command encoder
   //   boundaries. These can be removed early from the encoders inputs and
-  //   outputs since they don't need synchronization.
+  //   outputs since they don't need synchronization -- unless a previous
+  //   command encoder wrote the temporary's buffer, see below.
   if (!encoder_) {
     return;
-  }
-
-  // Remove temporaries from inputs and outputs.
-  for (auto& t : temporaries_) {
-    all_outputs_.erase(t.buffer().ptr());
-    all_inputs_.erase(t.buffer().ptr());
   }
 
   // Keep references to the fences we waited on and put them in the completion
@@ -450,6 +445,22 @@ void CommandEncoder::end_encoding() {
   std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on;
   {
     std::lock_guard lk(outputs_mtx_);
+    // Remove temporaries from inputs and outputs.
+    //
+    // A temporary ARRAY does not cross command encoder boundaries, but its
+    // BUFFER can: eval_gpu helpers alias a caller's buffer into a temporary
+    // (`copy_shared_buffer`), and the allocator recycles freed buffers with
+    // no regard for command buffers still in flight. When a previous encoder
+    // wrote that buffer, the wait below is the only thing ordering the two,
+    // so the temporary has to keep its place in the bookkeeping.
+    for (auto& t : temporaries_) {
+      auto ptr = t.buffer().ptr();
+      if (prev_ce_outputs_.find(ptr) != prev_ce_outputs_.end()) {
+        continue;
+      }
+      all_outputs_.erase(ptr);
+      all_inputs_.erase(ptr);
+    }
     for (auto& in : all_inputs_) {
       if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
         // If we've already waited on a fence, don't wait on it again.
