@@ -303,6 +303,24 @@ MTL::Library* load_library(
 
 } // namespace
 
+// DIAGNOSTIC ONLY: set MLX_SPLIT_DEBUG=1 to print one line per command
+// encoder boundary with the fence bookkeeping it performed and the waits it
+// dropped (=2 also prints one line per dropped wait).  Off by default, read
+// once.
+static int split_debug() {
+  static int level = env::get_var("MLX_SPLIT_DEBUG", 0);
+  return level;
+}
+
+// DIAGNOSTIC ONLY: MLX_SPLIT_FIX=1 keeps temporaries whose buffer a previous
+// command encoder wrote in the fence bookkeeping, so end_encoding() still
+// waits on the producer's fence.  This exists so one binary can A/B the fix;
+// the shipped fix is unconditional.
+static bool split_fix() {
+  static bool enabled = env::get_var("MLX_SPLIT_FIX", 0) != 0;
+  return enabled;
+}
+
 CommandEncoder::CommandEncoder(
     Device& d,
     int index,
@@ -439,17 +457,35 @@ void CommandEncoder::end_encoding() {
     return;
   }
 
-  // Remove temporaries from inputs and outputs.
-  for (auto& t : temporaries_) {
-    all_outputs_.erase(t.buffer().ptr());
-    all_inputs_.erase(t.buffer().ptr());
-  }
+  const int diag = split_debug();
+  const bool fix = split_fix();
+  size_t diag_n_inputs = all_inputs_.size();
+  size_t diag_n_outputs = all_outputs_.size();
 
   // Keep references to the fences we waited on and put them in the completion
   // handler so they are not prematurely released.
   std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on;
+  size_t diag_dropped_raw = 0;
+  size_t diag_war = 0;
+  size_t diag_kept = 0;
   {
     std::lock_guard lk(outputs_mtx_);
+    // Remove temporaries from inputs and outputs.  With MLX_SPLIT_FIX=1 a
+    // temporary whose buffer a previous command encoder wrote is KEPT, so the
+    // wait below still orders this encoder after that producer.
+    std::vector<const void*> diag_temp_ptrs;
+    for (auto& t : temporaries_) {
+      auto ptr = t.buffer().ptr();
+      if (diag && ptr != nullptr) {
+        diag_temp_ptrs.push_back(ptr);
+      }
+      if (fix && prev_ce_outputs_.find(ptr) != prev_ce_outputs_.end()) {
+        diag_kept++;
+        continue;
+      }
+      all_outputs_.erase(ptr);
+      all_inputs_.erase(ptr);
+    }
     for (auto& in : all_inputs_) {
       if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
         // If we've already waited on a fence, don't wait on it again.
@@ -459,15 +495,68 @@ void CommandEncoder::end_encoding() {
         }
       }
     }
+    if (diag) {
+      // A temporary whose buffer a previous (possibly in-flight) command
+      // encoder wrote needs the same fence wait every other input gets; the
+      // erase above dropped it.  Count only the ones not covered by another
+      // input's wait on the same fence.
+      for (auto& p : diag_temp_ptrs) {
+        if (auto it = prev_ce_outputs_.find(p); it != prev_ce_outputs_.end()) {
+          if (waiting_on.find(it->second) == waiting_on.end()) {
+            diag_dropped_raw++;
+            if (diag > 1) {
+              fprintf(
+                  stderr,
+                  "[mlx-split]   DROP enc=%d temp_buf=%p producer_fence=%p\n",
+                  encoder_seq_,
+                  p,
+                  (void*)it->second.get());
+            }
+          }
+        }
+      }
+      // Write-after-read across encoders: this encoder writes a buffer a
+      // previous encoder read and never wrote (so no fence covers it).
+      for (auto& out : all_outputs_) {
+        if (prev_ce_outputs_.find(out) == prev_ce_outputs_.end() &&
+            prev_ce_inputs_.find(out) != prev_ce_inputs_.end()) {
+          diag_war++;
+        }
+      }
+      for (auto& in : all_inputs_) {
+        prev_ce_inputs_[in] = fence_;
+      }
+    }
     for (auto& out : all_outputs_) {
       prev_ce_outputs_[out] = fence_;
     }
   }
 
+  if (diag) {
+    fprintf(
+        stderr,
+        "[mlx-split] enc=%d ops=%d mb=%zu in=%zu out=%zu temps=%zu "
+        "waits=%zu dropped_temp_waits=%zu kept=%zu war=%zu\n",
+        encoder_seq_++,
+        buffer_ops_,
+        buffer_sizes_ >> 20,
+        diag_n_inputs,
+        diag_n_outputs,
+        temporaries_.size(),
+        waiting_on.size(),
+        diag_dropped_raw,
+        diag_kept,
+        diag_war);
+  }
+
   encoder_->updateFence(fence_.get());
   buffer_->addCompletedHandler([this,
+                                diag,
                                 fence = std::move(fence_),
                                 temporaries = std::move(temporaries_),
+                                all_inputs = (diag ? all_inputs_
+                                                   : std::unordered_set<
+                                                         const void*>{}),
                                 all_outputs = std::move(all_outputs_),
                                 waiting_on = std::move(waiting_on)](
                                    MTL::CommandBuffer*) mutable {
@@ -476,6 +565,15 @@ void CommandEncoder::end_encoding() {
       if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
         if (it->second == fence) {
           prev_ce_outputs_.erase(it);
+        }
+      }
+    }
+    if (diag) {
+      for (auto& i : all_inputs) {
+        if (auto it = prev_ce_inputs_.find(i); it != prev_ce_inputs_.end()) {
+          if (it->second == fence) {
+            prev_ce_inputs_.erase(it);
+          }
         }
       }
     }

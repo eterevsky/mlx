@@ -139,6 +139,10 @@ class MLX_API CommandEncoder {
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+  // DIAGNOSTIC ONLY (MLX_SPLIT_DEBUG): a map of prior command encoder *inputs*
+  // to their fence, used to report write-after-read hazards across encoders.
+  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_inputs_;
+  int encoder_seq_{0};
   std::mutex outputs_mtx_;
 };
 
