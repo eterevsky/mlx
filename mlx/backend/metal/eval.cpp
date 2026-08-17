@@ -42,6 +42,13 @@ void eval(array& arr) {
     }
 
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
+    if (metal::split_debug() > 2) {
+      fprintf(
+          stderr,
+          "[mlx-split]   prim=%s size=%zu\n",
+          arr.primitive().name(),
+          static_cast<size_t>(arr.size()));
+    }
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
   std::unordered_set<std::shared_ptr<array::Data>> buffers;

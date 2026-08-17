@@ -250,6 +250,9 @@ class MLX_API Device {
   int max_mb_per_buffer_;
 };
 
+// DIAGNOSTIC ONLY (MLX_SPLIT_DEBUG level).
+int split_debug();
+
 MLX_API Device& device(mlx::core::Device);
 MLX_API CommandEncoder& get_command_encoder(Stream s);
 

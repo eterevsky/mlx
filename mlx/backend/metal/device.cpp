@@ -307,7 +307,7 @@ MTL::Library* load_library(
 // encoder boundary with the fence bookkeeping it performed and the waits it
 // dropped (=2 also prints one line per dropped wait).  Off by default, read
 // once.
-static int split_debug() {
+int split_debug() {
   static int level = env::get_var("MLX_SPLIT_DEBUG", 0);
   return level;
 }
